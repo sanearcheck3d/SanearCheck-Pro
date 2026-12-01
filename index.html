@@ -2227,7 +2227,11 @@ function imprimirLaudoGeralLote(){document.getElementById("tmbGeralData").textCo
  const sv=svgRede(),bm=document.getElementById("tmbMapaBox");
  if(sv){bm.style.display="";document.getElementById("tmbMapa").innerHTML=sv;document.getElementById("tmbMapaNota").textContent="Planta esquemática gerada a partir das coordenadas informadas ("+CRS_DEFS[crsSel].nome+"). Os números são os da coluna Nº da tabela; as setas indicam o sentido de montante para jusante."}else bm.style.display="none";
  let kb=0;document.querySelectorAll("#folha-timbrada .timbrado-box").forEach(b=>{if(b.style.display==="none")return;const h=b.querySelector("h3");if(h)h.textContent=(++kb)+". "+h.textContent.replace(/^\d+\.\s*/,"")});
- fecharModalLote();window.print();}
+ fecharModalLote();
+ const svgEl=document.querySelector("#tmbMapa svg"),notaEl=document.getElementById("tmbMapaNota");
+ if(sv&&svgEl&&crsSel!=="local"){notaEl.textContent+=" Carregando imagem de satélite…";
+  fundoSatelite(svgEl).then(ok=>{notaEl.textContent=notaEl.textContent.replace(" Carregando imagem de satélite…",ok?" Fundo: imagens de satélite da Esri (exige internet na hora de gerar o relatório).":" Sem imagem de satélite (sem internet ou serviço indisponível): planta esquemática sem fundo.");window.print()}).catch(()=>{window.print()});
+ }else window.print();}
 function escaparHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 /* ---- Importação de CSV: aceita ; , ou TAB, vírgula ou ponto decimal, aspas e BOM. Nenhuma linha é descartada em silêncio. ---- */
 function detectarSeparador(l){const c={";":0,"\t":0,",":0};let q=false;for(const ch of l){if(ch==='"')q=!q;else if(!q&&ch in c)c[ch]++;}return Object.keys(c).sort((a,b)=>c[b]-c[a])[0];}
@@ -2374,8 +2378,38 @@ function svgRede(){
  const leg=[["ok","Conforme"],["proj","Reprovado (Projeto)"],["obra","Reprovado (Obra)"],["faixa","Sem vazão (faixa de Q)"],["inv","Dados inválidos"]];let lx=pad;const yl=h-12;
  leg.forEach(([c,nm])=>{const wl=nm.length*4.9+34;sv+=`<line x1="${lx.toFixed(1)}" y1="${yl}" x2="${(lx+16).toFixed(1)}" y2="${yl}" stroke="${COR_ST_PDF[c]}" stroke-width="3.2" stroke-linecap="round"/><text x="${(lx+20).toFixed(1)}" y="${yl+3}" font-size="7.6" fill="#111827">${nm}</text>`;lx+=wl});
  if(!mostra)sv+=`<text x="${pad}" y="14" font-size="8" fill="#475569">Numeração omitida: rede com mais de 400 trechos (use a coluna Nº da tabela).</text>`;
- return sv+"</svg>";}
+ svgRede.geo={x0,y0,esc,pad,rod,w,h,ref};return sv+"</svg>";}
 
+
+/* ---- fundo de satélite (Esri) para a planta do laudo: junta os tiles num canvas alinhado à planta; se falhar, mantém a planta sem fundo ---- */
+function fundoSatelite(svgEl){
+ const g=svgRede.geo;if(!g||!svgEl||crsSel==="local")return Promise.resolve(false);
+ try{
+ const{x0,y0,esc,pad,rod,w,h,ref}=g,H=h-rod,S=2;
+ const inv=(px,py)=>{const xm=x0+(px-pad)/esc,ym=y0+(h-pad-rod-py)/esc;const p=crsSel==="4326"?[ref[0]+xm/(111320*Math.cos(ref[1]*Math.PI/180)),ref[1]+ym/111320]:[xm,ym];return paraLatLng(p)};
+ const C=[[0,0],[w,0],[0,H],[w,H]].map(c=>inv(c[0],c[1]));
+ if(C.some(c=>!Number.isFinite(c[0])||!Number.isFinite(c[1])||Math.abs(c[0])>85))return Promise.resolve(false);
+ const mpp=1/esc,res=z=>156543.03*Math.cos(C[0][0]*Math.PI/180)/Math.pow(2,z);
+ let z=10;while(z<17&&res(z)>mpp/2)z++;
+ const mp=(ll,zz)=>{const sz=256*Math.pow(2,zz),la=ll[0]*Math.PI/180;return[(ll[1]+180)/360*sz,(1-Math.log(Math.tan(la)+1/Math.cos(la))/Math.PI)/2*sz]};
+ let M,tx0,tx1,ty0,ty1;
+ for(;;){M=C.map(c=>mp(c,z));tx0=Math.floor(Math.min(...M.map(m=>m[0]))/256);tx1=Math.floor(Math.max(...M.map(m=>m[0]))/256);ty0=Math.floor(Math.min(...M.map(m=>m[1]))/256);ty1=Math.floor(Math.max(...M.map(m=>m[1]))/256);if((tx1-tx0+1)*(ty1-ty0+1)<=60||z<=8)break;z--}
+ const TL=M[0],TR=M[1],BL=M[2],u=[(TR[0]-TL[0])/w,(TR[1]-TL[1])/w],v=[(BL[0]-TL[0])/H,(BL[1]-TL[1])/H],det=u[0]*v[1]-u[1]*v[0];
+ const cv=document.createElement("canvas");cv.width=Math.round(w*S);cv.height=Math.round(H*S);const cx=cv.getContext("2d");
+ cx.setTransform(S*v[1]/det,-S*u[1]/det,-S*v[0]/det,S*u[0]/det,-S*(v[1]*TL[0]-v[0]*TL[1])/det,-S*(u[0]*TL[1]-u[1]*TL[0])/det);
+ const tarefas=[];let ok=0,total=0;
+ for(let ty=ty0;ty<=ty1;ty++)for(let tx=tx0;tx<=tx1;tx++){total++;tarefas.push(new Promise(res2=>{const im=new Image();im.crossOrigin="anonymous";im.onload=()=>{try{cx.drawImage(im,tx*256,ty*256,256,256);ok++}catch(_){}res2()};im.onerror=()=>res2();im.src="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/"+z+"/"+ty+"/"+tx}))}
+ const limite=new Promise(r=>setTimeout(r,12000));
+ return Promise.race([Promise.all(tarefas),limite]).then(()=>{
+  if(ok<Math.ceil(total*0.6))return false;
+  let url;try{url=cv.toDataURL("image/jpeg",0.86)}catch(_){return false}
+  const NS="http://www.w3.org/2000/svg",im=document.createElementNS(NS,"image");
+  im.setAttribute("href",url);im.setAttribute("x","0");im.setAttribute("y","0");im.setAttribute("width",w);im.setAttribute("height",H);im.setAttribute("preserveAspectRatio","none");
+  svgEl.insertBefore(im,svgEl.firstChild);
+  Array.from(svgEl.querySelectorAll("polyline")).forEach(pl=>{const c=pl.cloneNode(false);c.setAttribute("stroke","#ffffff");c.setAttribute("stroke-width","6.4");c.setAttribute("stroke-opacity",".9");pl.parentNode.insertBefore(c,pl)});
+  const cr=document.createElementNS(NS,"text");cr.setAttribute("x",w-4);cr.setAttribute("y",H-4);cr.setAttribute("font-size","6.5");cr.setAttribute("text-anchor","end");cr.setAttribute("fill","#ffffff");cr.setAttribute("stroke","#000");cr.setAttribute("stroke-width",".25");cr.textContent="Imagens © Esri, Maxar, Earthstar Geographics e comunidade GIS";svgEl.appendChild(cr);
+  return true});
+ }catch(e){return Promise.resolve(false)}}
 /* ---- importação de DXF ---- */
 function abrirModalDxf(){popularCrs();document.getElementById("modalDxf").style.display="flex";abrirFoco("modalDxf");}
 function fecharModalDxf(){document.getElementById("modalDxf").style.display="none";fecharFoco();}
